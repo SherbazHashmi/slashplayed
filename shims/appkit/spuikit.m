@@ -74,6 +74,7 @@ static UIViewController *sp_make_root_view_controller(void);  // spevent.m: its 
 static void sp_loading_attach(void);  // sploading.m
 static void sp_window_scene_connected(void);  // spwindow.m
 static void sp_scene_connect_late(void);
+static BOOL sp_control_portrait_allowed(void);  // spwindow.m: whether an iPhone may turn upright
 
 @interface SPSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @end
@@ -130,6 +131,16 @@ static void sp_bg_task_end(UIApplication *app, const char *why) {
     sp_stub_log("UIKit launched");
     return YES;
 }
+#if !TARGET_OS_VISION
+// The app's Info.plist keeps an iPhone landscape (ClientAssembly.swift); this answer replaces it, with the same
+// landscape on any iPhone but a Duo. On an iPhone Duo upright is allowed too unless the player chose Direct
+// controls (spwindow.m's control modes): held upright, the game sits on top with the on-screen controller
+// under it (spcontrols.m). An iPad keeps every orientation, as with no key for it.
+- (UIInterfaceOrientationMask)application:(UIApplication *)app supportedInterfaceOrientationsForWindow:(UIWindow *)window {
+    if (UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPhone) return UIInterfaceOrientationMaskAll;
+    return sp_control_portrait_allowed() ? UIInterfaceOrientationMaskAllButUpsideDown : UIInterfaceOrientationMaskLandscape;
+}
+#endif
 - (UISceneConfiguration *)application:(UIApplication *)app
     configurationForConnectingSceneSession:(UISceneSession *)session
                                    options:(UISceneConnectionOptions *)options {

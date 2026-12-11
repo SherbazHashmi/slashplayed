@@ -68,6 +68,122 @@ static CGRect sp_island_rect(UIScreen *screen) {
 static CGRect sp_game_island;
 static const char *sp_game_cut_source = "";
 
+// ---- control modes
+//
+// How the player drives the game, which also decides where the game sits in the scene window. One switch,
+// so a new way to play (a landscape overlay, a split-screen layout) is a new case here and in
+// sp_control_mode_for, not a branch spread through the geometry and the input code.
+//  - SPControlModeDirect: the game fills the window (minus the island's strip on an iPhone in landscape),
+//    driven by touch, a mouse or trackpad, a keyboard, or a game controller. Every device's behaviour
+//    before control modes existed, and still the only mode on any device but an iPhone Duo (sp_is_duo).
+//  - SPControlModeOnScreen: an iPhone Duo held upright, on either screen: the
+//    game is a landscape-shaped rect across the top, whole and uncropped, and the on-screen controller
+//    (spcontrols.m) fills the space below it, as a handheld emulator lays itself out.
+//  - SPControlModeOverlay: an iPhone Duo in landscape: the game rect as in Direct, and the same controller laid
+//    over it, translucent, its empty space passing touches through to the game. Its ⚙ turns the controls off
+//    in landscape (NSUserDefaults "sp_pad_landscape" = "off"), leaving only the ⚙ itself, to turn them on.
+// Upright is the player's choice too, NSUserDefaults "sp_control_mode" (the edit bar sets it): "auto" (unset)
+// is OnScreen when upright; "direct" keeps the app landscape-only, as before control modes.
+// $SP_CONTROL_MODE (run.sh's dev override) wins over it.
+typedef NS_ENUM(NSInteger, SPControlMode) {
+    SPControlModeDirect = 0,
+    SPControlModeOnScreen = 1,
+    SPControlModeOverlay = 2,
+};
+
+// An iPhone Duo, known by its hinge: UIHingeInteraction (spcontrols.m) reports a hinge only on a device that
+// has one, and the answer is kept in NSUserDefaults "sp_duo", so a later launch knows from its start (the
+// gamepad setting is seeded before the client reads its config: spcontrols.m's sp_controls_seed). Everything
+// control modes add (upright play, the on-screen controller, the landscape overlay, tabletop, the fold's
+// drawable fix) is for it alone: any other iPhone, an iPad and the headset play exactly as before.
+static int sp_duo = -1;  // -1 not read yet
+static BOOL sp_is_duo(void) {
+#if TARGET_OS_VISION
+    return NO;
+#else
+    if (sp_duo < 0) sp_duo = [NSUserDefaults.standardUserDefaults boolForKey:@"sp_duo"] ? 1 : 0;
+    return sp_duo == 1;
+#endif
+}
+
+static NSString *sp_control_mode_setting(void) {
+    const char *env = getenv("SP_CONTROL_MODE");
+    if (env && *env) return @(env);
+    return [NSUserDefaults.standardUserDefaults stringForKey:@"sp_control_mode"] ?: @"auto";
+}
+
+// Whether the app may turn upright at all (spuikit.m's app delegate asks): only an iPhone Duo, and not when
+// the player chose Direct.
+static BOOL sp_control_portrait_allowed(void) {
+#if TARGET_OS_VISION
+    return NO;
+#else
+    return sp_is_duo() && ![sp_control_mode_setting() isEqualToString:@"direct"];
+#endif
+}
+
+// Tabletop: an iPhone Duo half folded (its hinge partially open, UIHingeInteraction in spcontrols.m) in
+// landscape, the top half standing up with the game and the bottom half flat. The controls step aside there
+// on their own (Direct, the game on the whole screen) and come back when it opens flat or closes; the
+// player's Landscape setting is left as it is.
+static BOOL sp_tabletop;
+
+static SPControlMode sp_control_mode_for(CGSize scene) {
+#if TARGET_OS_VISION
+    return SPControlModeDirect;
+#else
+    if (!sp_is_duo()) return SPControlModeDirect;
+    if (scene.height > scene.width) return sp_control_portrait_allowed() ? SPControlModeOnScreen : SPControlModeDirect;
+    return sp_tabletop ? SPControlModeDirect : SPControlModeOverlay;
+#endif
+}
+
+static SPControlMode sp_control_mode(void) {
+    return sp_window ? sp_control_mode_for(sp_window.bounds.size) : SPControlModeDirect;
+}
+
+#if !TARGET_OS_VISION
+// SPControlModeOnScreen's game rect: the screen's own landscape shape (an iPhone Duo's inner screen is
+// 1.42:1, its outer 1.46:1, a 16 Pro 2.17:1, clamped to 4:3...2:1 so the game's UI still fits), as wide as
+// the window, under the top inset (the island), and never more than 60% of what's left, so the controller
+// keeps room. Whole points, so the drawable is a whole number of pixels.
+static CGRect sp_onscreen_game_rect(CGRect b) {
+    UIEdgeInsets in = sp_window.safeAreaInsets;
+    CGSize s = sp_window.windowScene.screen.bounds.size;
+    CGFloat aspect = s.width > 0 && s.height > 0 ? MAX(s.width, s.height) / MIN(s.width, s.height) : 16.0 / 9;
+    aspect = MIN(MAX(aspect, 4.0 / 3), 2.0);
+    // The whole width, side insets or not: an iPhone Duo's outer screen reports 84 pt on its hole-punch
+    // camera's side, a small hole the game and the controller run under (the player's choice, 2026-12-03).
+    CGFloat top = ceil(in.top), w = b.size.width, h = floor(w / aspect);
+    CGFloat most = floor((b.size.height - top - in.bottom) * 0.6);
+    if (h > most) {
+        h = most;
+        w = floor(h * aspect);
+    }
+    sp_game_island = CGRectNull;
+    sp_game_cut_source = "on-screen controls";
+    return CGRectMake(b.origin.x + floor((b.size.width - w) / 2), top, w, h);
+}
+#endif
+
+// The on-screen controller's part of the window: below the game, above the home indicator's inset
+// (OnScreen), or the game rect itself (Overlay). CGRectZero in Direct.
+static CGRect sp_game_rect(void);
+static CGRect sp_controls_rect(void) {
+#if TARGET_OS_VISION
+    return CGRectZero;
+#else
+    if (!sp_window) return CGRectZero;
+    SPControlMode mode = sp_control_mode();
+    if (mode == SPControlModeOverlay) return sp_game_rect();
+    if (mode != SPControlModeOnScreen) return CGRectZero;
+    CGRect b = sp_window.bounds, g = sp_game_rect();
+    UIEdgeInsets in = sp_window.safeAreaInsets;
+    CGFloat top = CGRectGetMaxY(g), bottom = b.size.height - MIN(in.bottom, 20);
+    return CGRectMake(0, top, b.size.width, MAX(0, bottom - top));
+#endif
+}
+
 // The game's part of the scene window, in UIKit points (origin the window's top left). Only the
 // island's side is cut: the top and bottom insets are the home indicator's, which hides itself
 // (SPRootViewController), and the other side's inset is only there for symmetry. In landscape iOS
@@ -84,7 +200,17 @@ static CGRect sp_game_rect(void) {
     CGRect b = sp_window.bounds;
 #if !TARGET_OS_VISION
     if (UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPhone) return b;
+    if (sp_control_mode_for(b.size) == SPControlModeOnScreen) return sp_onscreen_game_rect(b);
     UIEdgeInsets in = sp_window.safeAreaInsets;
+    // Insets that differ side to side aren't an island's symmetric pair (62/62 on a 16 Pro): an iPhone Duo's
+    // outer screen in landscape reports 84 pt on its hole-punch camera's side and none on the other. The camera
+    // is a small hole, not a strip, so the game keeps the whole width there and runs under it (the player's
+    // choice, 2026-12-03); its crop on that screen was the stale drawable (sp_layer_fit), not the inset.
+    if (sp_is_duo() && fabs(in.left - in.right) > 4) {
+        sp_game_island = CGRectNull;
+        sp_game_cut_source = "uneven safe area, not cut";
+        return b;
+    }
     CGFloat inset = MAX(in.left, in.right);
     UIScreen *screen = sp_window.windowScene.screen;
     if (inset <= 0 || inset * 2 >= b.size.width || !screen) return b;
@@ -306,9 +432,11 @@ static void sp_set_rect(id obj, void *key, CGRect r) {
 // game rect of the UIKit window, the one content view there is. The present hook (sp_hover_attach) goes
 // in with it, and the loading screen comes down at the first present, so neither may happen for a layer
 // off screen.
+static void sp_layer_fit(CALayer *l, CGRect game, BOOL resized);
 static void sp_layer_show(CALayer *l) {
     l.frame = sp_game_rect();
     l.contentsScale = sp_scale;
+    sp_layer_fit(l, l.frame, NO);
     [sp_window.rootViewController.view.layer addSublayer:l];
     sp_hover_attach(l);
 }
@@ -446,6 +574,30 @@ static void sp_set_layer_frame(CALayer *l, CGRect frame) {
     [tx commit];
 }
 
+// The client's CAMetalLayer against the game rect it was just fitted to. Folding an iPhone Duo from its inner
+// screen to its outer one shrinks the scene by a third at once, and the game came up cropped on its right by
+// the width of the island's strip and pushed against it (2026-12-03): the layer had the new, cut rect, but
+// its drawable was still the size the client last chose, and a layer drawn top-left shows a bigger drawable's
+// top-left corner. So: the layer always scales its drawable to its bounds (never crops), and after a resize a
+// drawable that doesn't match the rect is set to it, as the client sets it on a Mac's live resize. Logged,
+// both, so a device log says which happened. CAMetalLayer isn't linked here: drawableSize goes by message.
+static void sp_layer_fit(CALayer *l, CGRect game, BOOL resized) {
+    if (!sp_is_duo()) return;  // only a Duo folds; any other device keeps the client's own layer as it was
+    if (![l.contentsGravity isEqualToString:@"resize"]) {
+        sp_stub_log([NSString stringWithFormat:@"client's layer gravity %@ -> resize", l.contentsGravity].UTF8String);
+        l.contentsGravity = @"resize";
+    }
+    if (![l respondsToSelector:@selector(drawableSize)] || ![l respondsToSelector:@selector(setDrawableSize:)]) return;
+    CGSize d = ((CGSize (*)(id, SEL))objc_msgSend)(l, @selector(drawableSize));
+    CGSize want = CGSizeMake(round(game.size.width * sp_scale), round(game.size.height * sp_scale));
+    if (fabs(d.width - want.width) < 1 && fabs(d.height - want.height) < 1) return;
+    sp_stub_log([NSString stringWithFormat:@"client's drawable %gx%g px for the game's %gx%g px%s", d.width, d.height,
+                 want.width, want.height, resized ? ": set to the game's" : ""].UTF8String);
+    if (resized) ((void (*)(id, SEL, CGSize))objc_msgSend)(l, @selector(setDrawableSize:), want);
+}
+
+static void sp_controls_update(void);  // spcontrols.m: the on-screen controller follows the mode and the rect
+
 // Called on the client's side of the main thread each time it pumps events, which is also how a
 // change in the safe area is noticed (no UIKit callback is needed: the client pumps every frame). The
 // first time, whenever the game rect changed size since, and whenever the client's layer isn't where
@@ -459,6 +611,7 @@ static void sp_set_layer_frame(CALayer *l, CGRect frame) {
 // 0,0, once while handling the first resize (iPhone 16 Pro, 2026-10-31), so the layer goes back to the
 // game rect's origin, and telling the client again would only have it do that again.
 static void sp_window_track_scene(void) {
+    sp_controls_update();
     if (!sp_window || !sp_client_window) return;
     CGRect game = sp_game_rect();
     CGSize size = game.size;
@@ -484,9 +637,15 @@ static void sp_window_track_scene(void) {
             : [NSString stringWithFormat:@", the game %gx%g at %g,%g (Dynamic Island %s; cut %g pt by the %s%@)",
                size.width, size.height, game.origin.x, game.origin.y, game.origin.x > 0 ? "left" : "right",
                scene.width - size.width, sp_game_cut_source, island];
-        sp_stub_log([NSString stringWithFormat:@"scene %s %gx%g pt%@",
+        UIEdgeInsets in = sp_window.safeAreaInsets;
+#if TARGET_OS_VISION
+        CGSize screen = sp_screen_rect().size;  // visionOS has no UIScreen: the fixed screen the client sees
+#else
+        CGSize screen = sp_window.windowScene.screen.bounds.size;
+#endif
+        sp_stub_log([NSString stringWithFormat:@"scene %s %gx%g pt%@ | safe area t%g l%g b%g r%g, screen %gx%g",
                      !sp_told_rect.size.width ? "is" : resized ? "resized to" : "is still", scene.width,
-                     scene.height, cut].UTF8String);
+                     scene.height, cut, in.top, in.left, in.bottom, in.right, screen.width, screen.height].UTF8String);
     } else if (++layer_fixes <= 20) {
         sp_stub_log([NSString stringWithFormat:@"client's layer is %gx%g pt at %g,%g, back to the game's %gx%g at %g,%g",
                      layer.frame.size.width, layer.frame.size.height, layer.frame.origin.x, layer.frame.origin.y,
@@ -496,6 +655,11 @@ static void sp_window_track_scene(void) {
     if (layer) sp_set_layer_frame(layer, game);
     sp_game_moved(game);
     if (!resized && !layer_resized) return;  // moved, or the layer displaced, only
+    if (resized) {
+        SPControlMode mode = sp_control_mode();
+        sp_stub_log([NSString stringWithFormat:@"control mode %s", mode == SPControlModeOnScreen ? "on-screen"
+                     : mode == SPControlModeOverlay ? "overlay" : "direct"].UTF8String);
+    }
     CGRect frame = CGRectMake(0, 0, size.width, size.height);
     sp_set_rect(window, &sp_frame_key, frame);
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
@@ -508,4 +672,6 @@ static void sp_window_track_scene(void) {
     if ([delegate respondsToSelector:@selector(windowDidResize:)])
         ((void (*)(id, SEL, id))objc_msgSend)(delegate, @selector(windowDidResize:), n);
     [nc postNotification:n];
+    // After the client has had its say: its drawable should now be the new size.
+    if (layer) sp_layer_fit(layer, game, YES);
 }
